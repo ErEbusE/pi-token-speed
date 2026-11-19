@@ -14,5 +14,9 @@
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check token-speed.ts && node --check speed-math.ts"
   }
 }

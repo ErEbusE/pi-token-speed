@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
-import { cycleRates, estimateSpeed, median, weightedMedian } from "../speed-math.ts";
+import { runInNewContext } from "node:vm";
+
+const extensionSource = await readFile(new URL("../token-speed.ts", import.meta.url), "utf8");
+const startMarker = "// BEGIN TESTABLE SPEED CALCULATIONS";
+const endMarker = "// END TESTABLE SPEED CALCULATIONS";
+const start = extensionSource.indexOf(startMarker);
+const end = extensionSource.indexOf(endMarker);
+assert.ok(start !== -1 && end > start, "speed calculation test section should exist");
+const source = extensionSource.slice(start + startMarker.length, end);
+const javascript = stripTypeScriptTypes(source, { mode: "strip" });
+const { cycleRates, estimateSpeed, median, weightedMedian } = runInNewContext(
+	`${javascript}\n({ cycleRates, estimateSpeed, median, weightedMedian })`,
+);
 
 function samplesForRates(rates, span = 1000) {
 	const samples = [{ at: 0, tokens: 0 }];
@@ -28,10 +42,8 @@ test("cycleRates ignores zero-time and non-increasing token samples", () => {
 		{ at: 200, tokens: 4 },
 		{ at: 300, tokens: 6 },
 	];
-	assert.deepEqual(cycleRates(samples, 10), [
-		{ rate: 20, span: 100 },
-		{ rate: 20, span: 100 },
-	]);
+	const actual = Array.from(cycleRates(samples, 10), ({ rate, span }) => [rate, span]);
+	assert.deepEqual(actual, [[20, 100], [20, 100]]);
 });
 
 test("weightedMedian weights rates by elapsed time", () => {

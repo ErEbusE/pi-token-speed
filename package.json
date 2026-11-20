@@ -7,6 +7,10 @@
   "pi": {
     "extensions": ["./token-speed.ts"]
   },
+  "files": [
+    "README.md",
+    "token-speed.ts"
+  ],
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
@@ -17,6 +21,6 @@
   },
   "scripts": {
     "test": "node --test",
-    "check": "node --check token-speed.ts && node --check speed-math.ts"
+    "check": "node --check token-speed.ts && node --check test/token-speed.test.js"
   }
 }

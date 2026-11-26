@@ -37,12 +37,16 @@ function createMockHarness(options = {}) {
 	const statusHistory = [];
 	const notifications = [];
 	const emittedEvents = [];
+	let branchEntries = [...(options.branchEntries ?? [])];
 	let setFooterCalls = 0;
 
 	const ctx = {
 		mode: options.mode ?? "tui",
 		hasUI: options.hasUI ?? true,
 		model: options.model ?? { provider: "openai", id: "gpt-5" },
+		sessionManager: {
+			getBranch: () => branchEntries,
+		},
 		ui: {
 			setStatus(key, text) {
 				statusHistory.push({ key, text });
@@ -71,6 +75,9 @@ function createMockHarness(options = {}) {
 		registerCommand(name, spec) {
 			commands.set(name, spec);
 		},
+		appendEntry(customType, data) {
+			branchEntries.push({ type: "custom", customType, data });
+		},
 		events: {
 			on(event, cb) {
 				const set = bus.get(event) ?? new Set();
@@ -93,6 +100,10 @@ function createMockHarness(options = {}) {
 		statusHistory,
 		notifications,
 		emittedEvents,
+		getBranchEntries: () => branchEntries,
+		setBranchEntries(entries) {
+			branchEntries = [...entries];
+		},
 		getSetFooterCalls: () => setFooterCalls,
 		emitLifecycle(event, payload = {}) {
 			for (const cb of handlers.get(event) ?? []) cb(payload, ctx);
@@ -206,9 +217,11 @@ test("handshakes with pi-custom-footer regardless of load order and unregisters 
 	assert.deepEqual(registered1[0], {
 		id: "pi-token-speed:output-speed",
 		statusKey: "output-speed",
+		text: "⚡--tok/s TTFT--",
 		slot: "stats",
 		order: 100,
 		color: "auto",
+		visible: true,
 		source: "pi-token-speed",
 	});
 
@@ -265,9 +278,12 @@ test("/token-speed toggles status display, avoids waitTicker while disabled, and
 	assert.ok(savedStatus);
 
 	// Toggle off
+	const updated = [];
+	h.pi.events.on("custom-footer:update", (payload) => updated.push(payload));
 	await h.runCommand("token-speed");
 	assert.equal(h.statuses.has("output-speed"), false);
 	assert.equal(h.getSetFooterCalls(), 0);
+	assert.deepEqual(updated, [{ id: "pi-token-speed:output-speed", visible: false }]);
 
 	// Ensure no waitTicker interval starts while disabled
 	let intervalCalls = 0;
@@ -289,6 +305,10 @@ test("/token-speed toggles status display, avoids waitTicker while disabled, and
 	await h.runCommand("token-speed");
 	assert.equal(intervalCalls, 1, "waitTicker should start when re-enabled mid-wait");
 	assert.match(h.statuses.get("output-speed") ?? "", /…$/);
+	assert.deepEqual(updated, [
+		{ id: "pi-token-speed:output-speed", visible: false },
+		{ id: "pi-token-speed:output-speed", visible: true },
+	]);
 
 	// Clean up timer via agent_end
 	h.emitLifecycle("agent_end");
@@ -309,4 +329,58 @@ test("guards UI updates with ctx.hasUI (supports RPC mode and skips headless pri
 	rpc.emitLifecycle("before_provider_request");
 	assert.ok(rpc.statuses.get("output-speed"));
 	rpc.emitLifecycle("session_shutdown");
+});
+
+test("persists final metrics to session entries and restores them on resume and branch switch", () => {
+	const h = createMockHarness();
+	tokenSpeedExtension(h.pi);
+
+	h.emitLifecycle("session_start");
+	h.emitLifecycle("before_provider_request");
+	h.emitLifecycle("message_update", {
+		message: { role: "assistant", usage: { output: 10 } },
+		assistantMessageEvent: { type: "text_delta", delta: "hello world" },
+	});
+	h.emitLifecycle("turn_end", {
+		message: {
+			role: "assistant",
+			stopReason: "stop",
+			durationMs: 1000,
+			usage: { output: 50 },
+			content: [{ type: "text", text: "hello world" }],
+		},
+	});
+
+	const persisted = h.getBranchEntries().filter(
+		(entry) => entry.type === "custom" && entry.customType === "pi-token-speed",
+	);
+	assert.equal(persisted.length, 1);
+	assert.equal(persisted[0].data.model, "openai/gpt-5");
+	assert.ok(persisted[0].data.speed > 0);
+	assert.ok(persisted[0].data.ttft >= 0);
+
+	// Resume in a fresh extension instance with persisted branch entries
+	const resumed = createMockHarness({
+		branchEntries: [
+			{ type: "custom", customType: "pi-token-speed", data: { speed: 42.5, ttft: 320, model: "openai/gpt-5" } },
+			{ type: "custom", customType: "other-ext", data: { foo: 1 } },
+			{ type: "custom", customType: "pi-token-speed", data: { speed: 128.4, ttft: 1460, model: "anthropic/claude-sonnet-4" } },
+			{ type: "custom", customType: "pi-token-speed", data: { speed: -1, ttft: 100 } },
+		],
+	});
+	tokenSpeedExtension(resumed.pi);
+	resumed.emitLifecycle("session_start");
+	assert.equal(resumed.statuses.get("output-speed"), "⚡128tok/s TTFT1.5s");
+
+	// Switch to an earlier branch via /tree
+	resumed.setBranchEntries([
+		{ type: "custom", customType: "pi-token-speed", data: { speed: 42.5, ttft: 320 } },
+	]);
+	resumed.emitLifecycle("session_tree");
+	assert.equal(resumed.statuses.get("output-speed"), "⚡42.5tok/s TTFT320ms");
+
+	// Switch to an empty branch clears display
+	resumed.setBranchEntries([]);
+	resumed.emitLifecycle("session_tree");
+	assert.equal(resumed.statuses.has("output-speed"), false);
 });

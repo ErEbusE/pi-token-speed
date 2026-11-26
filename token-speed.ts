@@ -3,10 +3,13 @@ import { performance } from "node:perf_hooks";
 
 const STATUS = "output-speed";
 const COMMAND = "token-speed";
+const ENTRY_TYPE = "pi-token-speed";
+const IDLE_PLACEHOLDER = "⚡--tok/s TTFT--";
 const CUSTOM_FOOTER_ITEM_ID = "pi-token-speed:output-speed";
 const CUSTOM_FOOTER_SOURCE = "pi-token-speed";
 const CUSTOM_FOOTER_EVENTS = {
 	register: "custom-footer:register",
+	update: "custom-footer:update",
 	unregister: "custom-footer:unregister",
 	ready: "custom-footer:ready",
 	discover: "custom-footer:discover",
@@ -29,6 +32,7 @@ type ResponseState = {
 };
 type SpeedHistory = { samples: number[]; next: number };
 type HistoryStore = { models: Map<string, SpeedHistory> };
+type PersistedSpeedEntry = { speed: number; ttft: number; model?: string };
 
 function getHistoryStore(): HistoryStore {
 	const holder = globalThis as any;
@@ -155,10 +159,19 @@ export default function (pi: ExtensionAPI) {
 		pi.events.emit(CUSTOM_FOOTER_EVENTS.register, {
 			id: CUSTOM_FOOTER_ITEM_ID,
 			statusKey: STATUS,
+			text: IDLE_PLACEHOLDER,
 			slot: "stats",
 			order: 100,
 			color: "auto",
+			visible: enabled,
 			source: CUSTOM_FOOTER_SOURCE,
+		});
+	};
+
+	const syncCustomFooterVisibility = () => {
+		pi.events.emit(CUSTOM_FOOTER_EVENTS.update, {
+			id: CUSTOM_FOOTER_ITEM_ID,
+			visible: enabled,
 		});
 	};
 
@@ -198,6 +211,34 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS, undefined);
 	};
 
+	const restoreFromBranch = (ctx: ExtensionContext) => {
+		clearSpeed(ctx);
+		lastFinalSpeed = undefined;
+		lastFinalTtft = undefined;
+
+		const branch = ctx.sessionManager?.getBranch?.();
+		if (!Array.isArray(branch)) return;
+
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry?.type !== "custom" || entry.customType !== ENTRY_TYPE) continue;
+			const data = entry.data as Partial<PersistedSpeedEntry> | undefined;
+			if (
+				typeof data?.speed === "number" &&
+				Number.isFinite(data.speed) &&
+				data.speed > 0 &&
+				typeof data?.ttft === "number" &&
+				Number.isFinite(data.ttft) &&
+				data.ttft >= 0
+			) {
+				lastFinalSpeed = data.speed;
+				lastFinalTtft = data.ttft;
+				updateStatus(ctx, lastFinalSpeed, lastFinalTtft, false);
+				return;
+			}
+		}
+	};
+
 	const ensureResponse = (now: number): ResponseState => {
 		if (!response) {
 			response = {
@@ -228,11 +269,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		ensureCustomFooterSubscription();
 		registerWithCustomFooter();
-		clearSpeed(ctx);
-		response = undefined;
-		pendingRequestSentAt = undefined;
-		lastFinalSpeed = undefined;
-		lastFinalTtft = undefined;
+		restoreFromBranch(ctx);
 	});
 
 	pi.on("before_provider_request", (_event, ctx) => {
@@ -338,6 +375,11 @@ export default function (pi: ExtensionAPI) {
 		if (finalSpeed !== undefined && finalSpeed > 0) {
 			lastFinalSpeed = finalSpeed;
 			lastFinalTtft = ttft ?? 0;
+			pi.appendEntry<PersistedSpeedEntry>(ENTRY_TYPE, {
+				speed: lastFinalSpeed,
+				ttft: lastFinalTtft,
+				...(key ? { model: key } : {}),
+			});
 			updateStatus(ctx, finalSpeed, lastFinalTtft, false);
 		} else if (enabled) {
 			ctx.ui.setStatus(STATUS, undefined);
@@ -348,6 +390,7 @@ export default function (pi: ExtensionAPI) {
 		description: "Toggle output speed and TTFT status display",
 		handler: async (_args, ctx) => {
 			enabled = !enabled;
+			syncCustomFooterVisibility();
 			if (enabled) {
 				if (response && response.firstTokenAt === undefined && pendingRequestSentAt !== undefined) {
 					updateStatus(ctx, response.lastLiveSpeed, performance.now() - response.requestSentAt, true);
@@ -369,9 +412,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		clearSpeed(ctx);
-		lastFinalSpeed = undefined;
-		lastFinalTtft = undefined;
+		restoreFromBranch(ctx);
 	});
 	pi.on("model_select", (_event, ctx) => {
 		clearSpeed(ctx);

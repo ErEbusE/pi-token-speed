@@ -279,11 +279,19 @@ test("/token-speed toggles status display, avoids waitTicker while disabled, and
 
 	// Toggle off
 	const updated = [];
+	const reRegistered = [];
 	h.pi.events.on("custom-footer:update", (payload) => updated.push(payload));
+	h.pi.events.on("custom-footer:register", (payload) => reRegistered.push(payload));
 	await h.runCommand("token-speed");
 	assert.equal(h.statuses.has("output-speed"), false);
 	assert.equal(h.getSetFooterCalls(), 0);
-	assert.deepEqual(updated, [{ id: "pi-token-speed:output-speed", visible: false }]);
+	assert.deepEqual(updated, [{ id: "pi-token-speed:output-speed", visible: false, text: undefined }]);
+
+	// Late custom-footer:ready while disabled must not leak idle placeholder text
+	h.pi.events.emit("custom-footer:ready", { version: 1 });
+	assert.equal(reRegistered.length, 1);
+	assert.equal(reRegistered[0].visible, false);
+	assert.equal(reRegistered[0].text, undefined);
 
 	// Ensure no waitTicker interval starts while disabled
 	let intervalCalls = 0;
@@ -306,8 +314,8 @@ test("/token-speed toggles status display, avoids waitTicker while disabled, and
 	assert.equal(intervalCalls, 1, "waitTicker should start when re-enabled mid-wait");
 	assert.match(h.statuses.get("output-speed") ?? "", /…$/);
 	assert.deepEqual(updated, [
-		{ id: "pi-token-speed:output-speed", visible: false },
-		{ id: "pi-token-speed:output-speed", visible: true },
+		{ id: "pi-token-speed:output-speed", visible: false, text: undefined },
+		{ id: "pi-token-speed:output-speed", visible: true, text: "⚡--tok/s TTFT--" },
 	]);
 
 	// Clean up timer via agent_end

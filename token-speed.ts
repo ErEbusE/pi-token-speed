@@ -159,7 +159,7 @@ export default function (pi: ExtensionAPI) {
 		pi.events.emit(CUSTOM_FOOTER_EVENTS.register, {
 			id: CUSTOM_FOOTER_ITEM_ID,
 			statusKey: STATUS,
-			text: IDLE_PLACEHOLDER,
+			text: enabled ? IDLE_PLACEHOLDER : undefined,
 			slot: "stats",
 			order: 100,
 			color: "auto",
@@ -172,6 +172,7 @@ export default function (pi: ExtensionAPI) {
 		pi.events.emit(CUSTOM_FOOTER_EVENTS.update, {
 			id: CUSTOM_FOOTER_ITEM_ID,
 			visible: enabled,
+			text: enabled ? IDLE_PLACEHOLDER : undefined,
 		});
 	};
 

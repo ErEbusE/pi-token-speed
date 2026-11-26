@@ -52,5 +52,5 @@ npm run check  # 检查扩展语法
 
 本扩展通过 Pi 原生 `ctx.ui.setStatus("output-speed", text)` 输出纯文本指标：
 
-- **配合 `pi-custom-footer` 使用时**：扩展会在启动及 `custom-footer:ready` 时自动注册 `id: "pi-token-speed:output-speed"` 并绑定 `statusKey: "output-speed"`，默认以 `dim` 样式内联展示在 `stats` 统计区末尾（`order: 100`）；当前分支尚无数据时显示空闲占位符 `⚡--tok/s TTFT--`，运行 `/token-speed` 关闭时一并隐藏。你也可以通过 `/custom-footer ui` 或 `custom-footer.json` 覆盖其插槽、排序或配色。
+- **配合 `pi-custom-footer` 使用时**：扩展会在启动及 `custom-footer:ready` 时自动注册 `id: "pi-token-speed:output-speed"` 并绑定 `statusKey: "output-speed"`，默认以 `dim` 样式内联展示在 `stats` 统计区末尾（`order: 100`，位于内置项 `context(70)` 之后）；当前分支尚无数据时显示空闲占位符 `⚡--tok/s TTFT--`，运行 `/token-speed` 关闭时一并清除占位符并隐藏。你也可以通过 `/custom-footer ui` 或 `custom-footer.json` 的 `items` 调整其插槽、与内置项混排的顺序或配色。
 - **未安装 `pi-custom-footer` 时**：事件总线广播为无副作用空操作，指标会自动回退到 Pi 原生页脚的扩展状态行显示，无数据时默认隐藏以避免额外占用底部行。

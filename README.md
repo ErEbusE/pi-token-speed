@@ -7,13 +7,15 @@
 - **实时 TTFT 计时：** 测量从触发 `before_provider_request` hook 到收到首个流式内容（`text_delta`、`thinking_delta` 或 `toolcall_delta`）之间的延迟。
 - **实时速度估算：** 在流式输出过程中，结合已接收字符数（`chars / 4`）与 provider 返回的输出 token 用量（若可用）估算 `tok/s`，并通过窗口加权中位数和按模型的异常值过滤进行平滑处理。
 - **最终轮次指标：** 在文本轮次完成时，优先使用 provider 返回的输出 token 用量计算最终吞吐率（不可用时回退为字符数估算）。
-- **内联底部状态栏集成：** 替换默认的 Pi footer，将 `⚡<speed>tok/s TTFT<time>` 合并到标准统计信息中；速度和 TTFT 沿用统计项样式，并使用统一的项目间距。统计信息超出终端宽度时按原顺序换行，尽量完整保留；模型名和思考等级显示在最后一行右侧。
-- **切换命令：** 运行 `/speed-footer` 可在内联速度 footer 与 Pi 内置 footer 之间切换。
+- **适配 `pi-custom-footer`（零依赖事件总线）：** 通过 Pi 的 `pi.events` 自动向 `pi-custom-footer` 注册（`statusKey: "output-speed"`、`slot: "stats"`、`order: 100`），将 `⚡<speed>tok/s TTFT<time>` 内联显示在统计行中，并支持使用 `/custom-footer` 自定义插槽、顺序与配色。
+- **原生状态行自动回退：** 未安装 `pi-custom-footer` 时，自动通过 Pi 原生 `ctx.ui.setStatus` 在底部状态栏独立行显示。
+- **切换命令：** 运行 `/token-speed` 可开关输出速度与 TTFT 的状态显示。
 
 ## 环境要求
 
 - Node.js `>=22.19.0`
-- Pi coding agent（`@earendil-works/pi-coding-agent`、`@earendil-works/pi-ai`、`@earendil-works/pi-tui`）
+- Pi coding agent（`@earendil-works/pi-coding-agent`）
+- 可选：`pi-custom-footer`（安装后自动内联到统计行）
 
 ## 使用方法
 
@@ -39,12 +41,15 @@ npm test       # 运行 test 目录中的单元测试
 npm run check  # 检查扩展语法
 ```
 
-测试直接抽取并运行扩展文件中的速度计算函数。
+测试覆盖核心速度估算算法、与 `pi-custom-footer` 的事件总线集成、原生状态行回退行为及命令开关逻辑。
 
 ## 命令
 
-- `/speed-footer` — 在 Pi 底部统计行中切换输出速度和 TTFT 的显示，或恢复为 Pi 内置的 footer。
+- `/token-speed` — 开启或关闭底部状态栏中的输出速度与 TTFT 显示。
 
 ## 说明
 
-由于 Pi 的标准统计行由 footer 组件管理，本扩展通过 `ctx.ui.setFooter` 安装自定义 footer，并复现内置统计布局。统计项超宽时会换行，保持原有顺序；模型名和思考等级靠右显示在最后一行。若终端窄到无法同时容纳最后一项统计和模型信息，会优先保留统计，模型信息可能被截短。其他扩展状态仍显示在独立行。
+本扩展通过 Pi 原生 `ctx.ui.setStatus("output-speed", text)` 输出纯文本指标：
+
+- **配合 `pi-custom-footer` 使用时**：扩展会在启动及 `custom-footer:ready` 时自动注册 `id: "pi-token-speed:output-speed"` 并绑定 `statusKey: "output-speed"`，默认以 `dim` 样式内联展示在 `stats` 统计区末尾（`order: 100`）；你也可以通过 `/custom-footer ui` 或 `custom-footer.json` 覆盖其插槽、排序或配色。
+- **未安装 `pi-custom-footer` 时**：事件总线广播为无副作用空操作，指标会自动回退到 Pi 原生页脚的扩展状态行显示。

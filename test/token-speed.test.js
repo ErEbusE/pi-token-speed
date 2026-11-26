@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import tokenSpeedExtension from "../token-speed.ts";
 
 const extensionSource = await readFile(new URL("../token-speed.ts", import.meta.url), "utf8");
 const startMarker = "// BEGIN TESTABLE SPEED CALCULATIONS";
@@ -26,6 +27,82 @@ function samplesForRates(rates, span = 1000) {
 		samples.push({ at, tokens });
 	}
 	return samples;
+}
+
+function createMockHarness(options = {}) {
+	const handlers = new Map();
+	const bus = new Map();
+	const commands = new Map();
+	const statuses = new Map();
+	const statusHistory = [];
+	const notifications = [];
+	const emittedEvents = [];
+	let setFooterCalls = 0;
+
+	const ctx = {
+		mode: options.mode ?? "tui",
+		hasUI: options.hasUI ?? true,
+		model: options.model ?? { provider: "openai", id: "gpt-5" },
+		ui: {
+			setStatus(key, text) {
+				statusHistory.push({ key, text });
+				if (text === undefined) statuses.delete(key);
+				else statuses.set(key, text);
+			},
+			setFooter() {
+				setFooterCalls++;
+			},
+			notify(text, level = "info") {
+				notifications.push({ text, level });
+			},
+		},
+	};
+
+	const pi = {
+		on(event, cb) {
+			const list = handlers.get(event) ?? [];
+			list.push(cb);
+			handlers.set(event, list);
+			return () => {
+				const idx = list.indexOf(cb);
+				if (idx >= 0) list.splice(idx, 1);
+			};
+		},
+		registerCommand(name, spec) {
+			commands.set(name, spec);
+		},
+		events: {
+			on(event, cb) {
+				const set = bus.get(event) ?? new Set();
+				set.add(cb);
+				bus.set(event, set);
+				return () => set.delete(cb);
+			},
+			emit(event, data) {
+				emittedEvents.push({ event, data });
+				for (const cb of Array.from(bus.get(event) ?? [])) cb(data);
+			},
+		},
+	};
+
+	return {
+		pi,
+		ctx,
+		commands,
+		statuses,
+		statusHistory,
+		notifications,
+		emittedEvents,
+		getSetFooterCalls: () => setFooterCalls,
+		emitLifecycle(event, payload = {}) {
+			for (const cb of handlers.get(event) ?? []) cb(payload, ctx);
+		},
+		async runCommand(name, args = "") {
+			const cmd = commands.get(name);
+			assert.ok(cmd, `missing command ${name}`);
+			await cmd.handler(args, ctx);
+		},
+	};
 }
 
 test("median handles empty, odd, and even inputs", () => {
@@ -68,4 +145,168 @@ test("estimateSpeed uses the weighted median for a full window and filters outli
 		estimateSpeed(samplesForRates([100, 100, 100, 100, 100, 100, 1000]), { median: 100, bound: 200 }),
 		100,
 	);
+});
+
+test("falls back to native setStatus with plain text and never calls setFooter when pi-custom-footer is absent", () => {
+	const h = createMockHarness();
+	tokenSpeedExtension(h.pi);
+
+	h.emitLifecycle("session_start");
+	assert.equal(h.getSetFooterCalls(), 0);
+	assert.equal(h.statuses.has("output-speed"), false);
+
+	h.emitLifecycle("before_provider_request");
+	const waitingText = h.statuses.get("output-speed");
+	assert.ok(waitingText, "waiting status should be set");
+	assert.match(waitingText, /^⚡\.\.\.tok\/s TTFT\d+(?:ms|s)…$/);
+	assert.equal(/\x1b\[/.test(waitingText), false, "status text should remain plain text without ANSI");
+
+	h.emitLifecycle("message_start", { message: { role: "assistant" } });
+	h.emitLifecycle("message_update", {
+		message: { role: "assistant", usage: { output: 5 } },
+		assistantMessageEvent: { type: "text_delta", delta: "hello world" },
+	});
+	const liveText = h.statuses.get("output-speed");
+	assert.ok(liveText);
+	assert.match(liveText, /^⚡(?:\.\.\.|\d+(?:\.\d+)?)tok\/s TTFT\d+(?:ms|s)$/);
+	assert.equal(liveText.endsWith("…"), false);
+
+	h.emitLifecycle("turn_end", {
+		message: {
+			role: "assistant",
+			stopReason: "stop",
+			durationMs: 1000,
+			usage: { output: 50 },
+			content: [{ type: "text", text: "hello world" }],
+		},
+	});
+	const finalText = h.statuses.get("output-speed");
+	assert.ok(finalText);
+	assert.match(finalText, /^⚡\d+(?:\.\d+)?tok\/s TTFT\d+(?:ms|s)$/);
+	assert.equal(/\x1b\[/.test(finalText), false);
+
+	h.emitLifecycle("session_shutdown");
+	assert.equal(h.statuses.has("output-speed"), false);
+	assert.equal(h.getSetFooterCalls(), 0);
+});
+
+test("handshakes with pi-custom-footer regardless of load order and unregisters on shutdown", () => {
+	// Order 1: pi-custom-footer is already loaded before pi-token-speed
+	const h1 = createMockHarness();
+	const registered1 = [];
+	const unregistered1 = [];
+	h1.pi.events.on("custom-footer:discover", () => {
+		h1.pi.events.emit("custom-footer:ready", { version: 1 });
+	});
+	h1.pi.events.on("custom-footer:register", (payload) => registered1.push(payload));
+	h1.pi.events.on("custom-footer:unregister", (payload) => unregistered1.push(payload));
+
+	tokenSpeedExtension(h1.pi);
+	assert.equal(registered1.length, 1);
+	assert.deepEqual(registered1[0], {
+		id: "pi-token-speed:output-speed",
+		statusKey: "output-speed",
+		slot: "stats",
+		order: 100,
+		color: "auto",
+		source: "pi-token-speed",
+	});
+
+	// Order 2: pi-token-speed loads before pi-custom-footer
+	const h2 = createMockHarness();
+	const registered2 = [];
+	const unregistered2 = [];
+	tokenSpeedExtension(h2.pi);
+
+	h2.pi.events.on("custom-footer:register", (payload) => registered2.push(payload));
+	h2.pi.events.on("custom-footer:unregister", (payload) => unregistered2.push(payload));
+	h2.pi.events.emit("custom-footer:ready", { version: 1 });
+	assert.equal(registered2.length, 1);
+	assert.equal(registered2[0].statusKey, "output-speed");
+	assert.equal(registered2[0].slot, "stats");
+
+	// Shutdown unregisters and unsubscribes from ready
+	h2.emitLifecycle("session_shutdown");
+	assert.deepEqual(unregistered2, [{ id: "pi-token-speed:output-speed" }]);
+	h2.pi.events.emit("custom-footer:ready", { version: 1 });
+	assert.equal(registered2.length, 1, "shutdown should unsubscribe from custom-footer:ready");
+
+	// Session restart re-subscribes and re-registers
+	h2.emitLifecycle("session_start");
+	assert.equal(registered2.length, 2);
+	h2.pi.events.emit("custom-footer:ready", { version: 1 });
+	assert.equal(registered2.length, 3);
+	assert.equal(h2.getSetFooterCalls(), 0);
+});
+
+test("/token-speed toggles status display, avoids waitTicker while disabled, and never touches setFooter", async (t) => {
+	const h = createMockHarness();
+	tokenSpeedExtension(h.pi);
+
+	assert.equal(h.commands.has("token-speed"), true);
+	assert.equal(h.commands.has("speed-footer"), false);
+
+	h.emitLifecycle("session_start");
+	h.emitLifecycle("before_provider_request");
+	h.emitLifecycle("message_update", {
+		message: { role: "assistant", usage: { output: 20 } },
+		assistantMessageEvent: { type: "text_delta", delta: "some text" },
+	});
+	h.emitLifecycle("turn_end", {
+		message: {
+			role: "assistant",
+			stopReason: "stop",
+			durationMs: 500,
+			usage: { output: 25 },
+			content: [{ type: "text", text: "some text" }],
+		},
+	});
+	const savedStatus = h.statuses.get("output-speed");
+	assert.ok(savedStatus);
+
+	// Toggle off
+	await h.runCommand("token-speed");
+	assert.equal(h.statuses.has("output-speed"), false);
+	assert.equal(h.getSetFooterCalls(), 0);
+
+	// Ensure no waitTicker interval starts while disabled
+	let intervalCalls = 0;
+	const origSetInterval = globalThis.setInterval;
+	t.after(() => {
+		globalThis.setInterval = origSetInterval;
+	});
+	globalThis.setInterval = (...args) => {
+		intervalCalls++;
+		return origSetInterval(...args);
+	};
+
+	h.emitLifecycle("before_provider_request");
+	h.emitLifecycle("message_start", { message: { role: "assistant" } });
+	assert.equal(intervalCalls, 0, "waitTicker should not start while disabled");
+	assert.equal(h.statuses.has("output-speed"), false);
+
+	// Re-enabling while request is waiting immediately shows waiting status and starts ticker
+	await h.runCommand("token-speed");
+	assert.equal(intervalCalls, 1, "waitTicker should start when re-enabled mid-wait");
+	assert.match(h.statuses.get("output-speed") ?? "", /…$/);
+
+	// Clean up timer via agent_end
+	h.emitLifecycle("agent_end");
+	assert.equal(h.statuses.get("output-speed"), savedStatus);
+	assert.equal(h.getSetFooterCalls(), 0);
+});
+
+test("guards UI updates with ctx.hasUI (supports RPC mode and skips headless print/json mode)", () => {
+	const headless = createMockHarness({ mode: "print", hasUI: false });
+	tokenSpeedExtension(headless.pi);
+	headless.emitLifecycle("session_start");
+	headless.emitLifecycle("before_provider_request");
+	assert.equal(headless.statusHistory.length, 0);
+
+	const rpc = createMockHarness({ mode: "rpc", hasUI: true });
+	tokenSpeedExtension(rpc.pi);
+	rpc.emitLifecycle("session_start");
+	rpc.emitLifecycle("before_provider_request");
+	assert.ok(rpc.statuses.get("output-speed"));
+	rpc.emitLifecycle("session_shutdown");
 });

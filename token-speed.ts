@@ -1,11 +1,16 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { isAbsolute, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const STATUS = "output-speed";
-const COMMAND = "speed-footer";
+const COMMAND = "token-speed";
+const CUSTOM_FOOTER_ITEM_ID = "pi-token-speed:output-speed";
+const CUSTOM_FOOTER_SOURCE = "pi-token-speed";
+const CUSTOM_FOOTER_EVENTS = {
+	register: "custom-footer:register",
+	unregister: "custom-footer:unregister",
+	ready: "custom-footer:ready",
+	discover: "custom-footer:discover",
+} as const;
 const LIVE_REFRESH_MS = 100;
 const MAX_SAMPLES = 512;
 const HISTORY_CAP = 32;
@@ -24,18 +29,6 @@ type ResponseState = {
 };
 type SpeedHistory = { samples: number[]; next: number };
 type HistoryStore = { models: Map<string, SpeedHistory> };
-type UsageTotals = {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-};
-type CachedStats = UsageTotals & {
-	sessionId: string;
-	leafId: string | null;
-	latestCacheHitRate?: number;
-};
 
 function getHistoryStore(): HistoryStore {
 	const holder = globalThis as any;
@@ -46,134 +39,12 @@ function getHistoryStore(): HistoryStore {
 	return store;
 }
 
-function formatTokens(count: number): string {
-	if (count < 1000) return String(count);
-	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
-	if (count < 1000000) return `${Math.round(count / 1000)}k`;
-	if (count < 10000000) return `${(count / 1000000).toFixed(1)}M`;
-	return `${Math.round(count / 1000000)}M`;
-}
-
 function formatSpeed(speed: number): string {
 	return speed >= 100 ? speed.toFixed(0) : speed.toFixed(1);
 }
 
 function formatLatency(ms: number): string {
 	return ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 1000).toFixed(1)}s`;
-}
-
-function formatCwd(cwd: string, home: string | undefined): string {
-	if (!home) return cwd;
-	const relativeToHome = relative(resolve(home), resolve(cwd));
-	const isInsideHome = relativeToHome === "" ||
-		(relativeToHome !== ".." && !relativeToHome.startsWith(`..${sep}`) && !isAbsolute(relativeToHome));
-	if (!isInsideHome) return cwd;
-	return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
-}
-
-function wrapStatsParts(parts: string[], width: number): string[] {
-	if (width <= 0) return [];
-	const lines: string[] = [];
-	let current = "";
-
-	for (const part of parts) {
-		const partWidth = visibleWidth(part);
-		if (partWidth > width) {
-			if (current) lines.push(current);
-			const wrapped = wrapTextWithAnsi(part, width);
-			lines.push(...wrapped.slice(0, -1));
-			current = wrapped[wrapped.length - 1] ?? "";
-		} else if (!current) {
-			current = part;
-		} else if (visibleWidth(current) + 1 + partWidth <= width) {
-			current += ` ${part}`;
-		} else {
-			lines.push(current);
-			current = part;
-		}
-	}
-
-	if (current) lines.push(current);
-	return lines;
-}
-
-function buildStatsLines(parts: string[], right: string, width: number): string[] {
-	if (width <= 0) return [];
-	const stats = parts.join(" ");
-	const statsWidth = visibleWidth(stats);
-	const rightWidth = visibleWidth(right);
-
-	// Keep Pi's original single-row behavior while the statistics fit: the stats
-	// stay intact and the right-hand model name gets only the remaining width.
-	if (statsWidth <= width) {
-		if (statsWidth + 2 + rightWidth <= width) {
-			return [`${stats}${" ".repeat(width - statsWidth - rightWidth)}${right}`];
-		}
-		const available = width - statsWidth - 2;
-		const truncatedRight = available > 0 ? truncateToWidth(right, available, "") : "";
-		return [`${stats}${" ".repeat(Math.max(0, width - statsWidth - visibleWidth(truncatedRight)))}${truncatedRight}`];
-	}
-
-	// For wrapped stats, reserve room for the model on the final row. Move a
-	// suffix of complete stat items there; earlier items wrap in their original
-	// order using the full row width.
-	let suffixStart = parts.length;
-	const availableForSuffix = width - rightWidth - 2;
-	for (let index = parts.length - 1; index >= 0; index--) {
-		const suffix = parts.slice(index).join(" ");
-		if (visibleWidth(suffix) <= availableForSuffix) suffixStart = index;
-		else break;
-	}
-
-	if (suffixStart < parts.length) {
-		const prefixLines = wrapStatsParts(parts.slice(0, suffixStart), width);
-		const suffix = parts.slice(suffixStart).join(" ");
-		const suffixWidth = visibleWidth(suffix);
-		return [...prefixLines, `${suffix}${" ".repeat(width - suffixWidth - rightWidth)}${right}`];
-	}
-
-	// If the final stat item cannot share a row with the model, wrap it to the
-	// available width. Keep statistics intact and truncate the lower-priority
-	// model label only when the terminal is too narrow for both.
-	const last = parts[parts.length - 1];
-	if (!last) return wrapStatsParts(parts, width);
-	const prefixLines = wrapStatsParts(parts.slice(0, -1), width);
-	const rightBudget = Math.min(rightWidth, Math.max(0, width - 3));
-	const lastStatsWidth = Math.max(1, width - rightBudget - (rightBudget > 0 ? 2 : 0));
-	const wrappedLast = wrapTextWithAnsi(last, lastStatsWidth);
-	const precedingLines = [...prefixLines];
-	for (const wrappedLine of wrappedLast.slice(0, -1)) {
-		const previous = precedingLines[precedingLines.length - 1];
-		if (previous && visibleWidth(previous) + 1 + visibleWidth(wrappedLine) <= width) {
-			precedingLines[precedingLines.length - 1] = `${previous} ${wrappedLine}`;
-		} else {
-			precedingLines.push(wrappedLine);
-		}
-	}
-	const finalStats = wrappedLast[wrappedLast.length - 1] ?? "";
-	const finalStatsWidth = visibleWidth(finalStats);
-	const remainingForRight = Math.max(0, width - finalStatsWidth - 2);
-	const truncatedRight = remainingForRight > 0
-		? truncateToWidth(right, Math.min(rightBudget, remainingForRight), "")
-		: "";
-	const padding = truncatedRight
-		? Math.max(2, width - finalStatsWidth - visibleWidth(truncatedRight))
-		: 0;
-	return [...precedingLines, `${finalStats}${" ".repeat(padding)}${truncatedRight}`];
-}
-
-function addUsage(totals: UsageTotals, usage: {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: { total: number };
-}): void {
-	totals.input += usage.input;
-	totals.output += usage.output;
-	totals.cacheRead += usage.cacheRead;
-	totals.cacheWrite += usage.cacheWrite;
-	totals.cost += usage.cost.total;
 }
 
 // BEGIN TESTABLE SPEED CALCULATIONS
@@ -272,15 +143,41 @@ function recordHistory(store: HistoryStore, key: string | undefined, samples: Sa
 
 export default function (pi: ExtensionAPI) {
 	const history = getHistoryStore();
-	let inlineFooterEnabled = true;
-	let activeModel: ExtensionContext["model"];
-	let activeThinkingLevel: ExtensionContext["thinkingLevel"];
-	let requestFooterRender: (() => void) | undefined;
+	let enabled = true;
 	let response: ResponseState | undefined;
 	let pendingRequestSentAt: number | undefined;
 	let lastFinalSpeed: number | undefined;
 	let lastFinalTtft: number | undefined;
 	let waitTicker: ReturnType<typeof setInterval> | undefined;
+	let unsubscribeCustomFooterReady: (() => void) | undefined;
+
+	const registerWithCustomFooter = () => {
+		pi.events.emit(CUSTOM_FOOTER_EVENTS.register, {
+			id: CUSTOM_FOOTER_ITEM_ID,
+			statusKey: STATUS,
+			slot: "stats",
+			order: 100,
+			color: "auto",
+			source: CUSTOM_FOOTER_SOURCE,
+		});
+	};
+
+	const unregisterFromCustomFooter = () => {
+		pi.events.emit(CUSTOM_FOOTER_EVENTS.unregister, { id: CUSTOM_FOOTER_ITEM_ID });
+	};
+
+	const ensureCustomFooterSubscription = () => {
+		if (unsubscribeCustomFooterReady) return;
+		const maybeUnsub = (pi.events as unknown as {
+			on(event: string, cb: (data: unknown) => void): unknown;
+		}).on(CUSTOM_FOOTER_EVENTS.ready, registerWithCustomFooter);
+		unsubscribeCustomFooterReady = typeof maybeUnsub === "function"
+			? (maybeUnsub as () => void)
+			: () => {};
+	};
+
+	ensureCustomFooterSubscription();
+	pi.events.emit(CUSTOM_FOOTER_EVENTS.discover);
 
 	const stopWaitTicker = () => {
 		if (waitTicker !== undefined) clearInterval(waitTicker);
@@ -288,7 +185,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const updateStatus = (ctx: ExtensionContext, speed: number | undefined, ttft: number, waiting: boolean) => {
-		if (ctx.mode !== "tui" || !inlineFooterEnabled) return;
+		if (!ctx.hasUI || !enabled) return;
 		const shownSpeed = speed && speed > 0 ? speed : lastFinalSpeed;
 		const speedText = shownSpeed && shownSpeed > 0 ? formatSpeed(shownSpeed) : "...";
 		ctx.ui.setStatus(STATUS, `⚡${speedText}tok/s TTFT${formatLatency(ttft)}${waiting ? "…" : ""}`);
@@ -298,122 +195,7 @@ export default function (pi: ExtensionAPI) {
 		stopWaitTicker();
 		response = undefined;
 		pendingRequestSentAt = undefined;
-		if (ctx.mode === "tui") ctx.ui.setStatus(STATUS, undefined);
-	};
-
-	const installFooter = (ctx: ExtensionContext) => {
-		if (ctx.mode !== "tui") return;
-		activeModel = ctx.model;
-		activeThinkingLevel = ctx.thinkingLevel;
-
-		ctx.ui.setFooter((tui, theme, footerData) => {
-			requestFooterRender = () => tui.requestRender();
-			const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
-			let cachedStats: CachedStats | undefined;
-
-			return {
-				dispose: () => {
-					unsubscribe();
-					requestFooterRender = undefined;
-				},
-				invalidate() {},
-				render(width: number): string[] {
-					const sessionManager = ctx.sessionManager;
-					const sessionId = sessionManager.getSessionId();
-					const leafId = sessionManager.getLeafId();
-					let stats = cachedStats;
-
-					if (!stats || stats.sessionId !== sessionId || stats.leafId !== leafId) {
-						stats = {
-							sessionId,
-							leafId,
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							cost: 0,
-						};
-
-						for (const entry of sessionManager.getEntries()) {
-							if (entry.type === "usage") addUsage(stats, entry.usage);
-							else if (entry.type === "message" && entry.message.role === "assistant") {
-								const message = entry.message as AssistantMessage;
-								addUsage(stats, message.usage);
-								const promptTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
-								stats.latestCacheHitRate = promptTokens > 0
-									? (message.usage.cacheRead / promptTokens) * 100
-									: undefined;
-							} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-								addUsage(stats, entry.message.usage);
-							} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-								addUsage(stats, entry.usage);
-							}
-						}
-						cachedStats = stats;
-					}
-
-					const contextUsage = ctx.getContextUsage();
-					const contextWindow = contextUsage?.contextWindow ?? activeModel?.contextWindow ?? 0;
-					const contextPercent = contextUsage?.percent == null ? "?" : contextUsage.percent.toFixed(1);
-					const contextPercentValue = contextUsage?.percent ?? 0;
-					let cwd = formatCwd(ctx.cwd, process.env.HOME || process.env.USERPROFILE);
-					const branch = footerData.getGitBranch();
-					if (branch) cwd += ` (${branch})`;
-					const sessionName = sessionManager.getSessionName();
-					if (sessionName) cwd += ` • ${sessionName}`;
-
-					const statsParts: string[] = [];
-					if (stats.input) statsParts.push(theme.fg("dim", `↑${formatTokens(stats.input)}`));
-					if (stats.output) statsParts.push(theme.fg("dim", `↓${formatTokens(stats.output)}`));
-					if (stats.cacheRead) statsParts.push(theme.fg("dim", `R${formatTokens(stats.cacheRead)}`));
-					if (stats.cacheWrite) statsParts.push(theme.fg("dim", `W${formatTokens(stats.cacheWrite)}`));
-					if ((stats.cacheRead > 0 || stats.cacheWrite > 0) && stats.latestCacheHitRate !== undefined) {
-						statsParts.push(theme.fg("dim", `CH${stats.latestCacheHitRate.toFixed(1)}%`));
-					}
-					if (stats.cost) statsParts.push(theme.fg("dim", `$${stats.cost.toFixed(3)}`));
-
-					const auto = pi.getSettings().compaction?.enabled !== false ? " (auto)" : "";
-					const contextText = contextPercent === "?"
-						? `?/${formatTokens(contextWindow)}${auto}`
-						: `${contextPercent}%/${formatTokens(contextWindow)}${auto}`;
-					const contextDisplay = contextPercentValue > 90
-						? theme.fg("error", contextText)
-						: contextPercentValue > 70
-							? theme.fg("warning", contextText)
-							: theme.fg("dim", contextText);
-					statsParts.push(contextDisplay);
-
-					const statuses = footerData.getExtensionStatuses();
-					const speed = statuses.get(STATUS);
-					if (speed) statsParts.push(theme.fg("dim", speed));
-
-					let right = activeModel?.id ?? "no-model";
-					if (activeModel?.reasoning) {
-						const level = activeThinkingLevel || "off";
-						right = level === "off" ? `${right} • thinking off` : `${right} • ${level}`;
-					}
-					const statsWidth = visibleWidth(statsParts.join(" "));
-					if (footerData.getAvailableProviderCount() > 1 && activeModel) {
-						const withProvider = `(${activeModel.provider}) ${right}`;
-						if (statsWidth + 2 + visibleWidth(withProvider) <= width) right = withProvider;
-					}
-
-					const statsLines = buildStatsLines(statsParts, theme.fg("dim", right), width);
-					const lines = [
-						truncateToWidth(theme.fg("dim", cwd), width, theme.fg("dim", "...")),
-						...statsLines,
-					];
-					const otherStatuses = Array.from(statuses.entries())
-						.filter(([key]) => key !== STATUS)
-						.sort(([a], [b]) => a.localeCompare(b))
-						.map(([, text]) => text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim());
-					if (otherStatuses.length > 0) {
-						lines.push(truncateToWidth(otherStatuses.join(" "), width, theme.fg("dim", "...")));
-					}
-					return lines;
-				},
-			};
-		});
+		if (ctx.hasUI) ctx.ui.setStatus(STATUS, undefined);
 	};
 
 	const ensureResponse = (now: number): ResponseState => {
@@ -430,9 +212,9 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const startWaitTicker = (ctx: ExtensionContext) => {
-		if (ctx.mode !== "tui" || waitTicker !== undefined) return;
+		if (!ctx.hasUI || !enabled || waitTicker !== undefined) return;
 		waitTicker = setInterval(() => {
-			if (response?.firstTokenAt !== undefined || pendingRequestSentAt === undefined) {
+			if (!enabled || response?.firstTokenAt !== undefined || pendingRequestSentAt === undefined) {
 				stopWaitTicker();
 				return;
 			}
@@ -444,18 +226,17 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		ensureCustomFooterSubscription();
+		registerWithCustomFooter();
 		clearSpeed(ctx);
-		activeModel = ctx.model;
-		activeThinkingLevel = ctx.thinkingLevel;
 		response = undefined;
 		pendingRequestSentAt = undefined;
 		lastFinalSpeed = undefined;
 		lastFinalTtft = undefined;
-		if (inlineFooterEnabled) installFooter(ctx);
 	});
 
 	pi.on("before_provider_request", (_event, ctx) => {
-		if (ctx.mode !== "tui") return;
+		if (!ctx.hasUI) return;
 		stopWaitTicker();
 		pendingRequestSentAt = performance.now();
 		response = {
@@ -470,13 +251,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("message_start", (event, ctx) => {
-		if (ctx.mode !== "tui" || event.message.role !== "assistant") return;
+		if (!ctx.hasUI || event.message.role !== "assistant") return;
 		ensureResponse(performance.now());
 		startWaitTicker(ctx);
 	});
 
 	pi.on("message_update", (event, ctx) => {
-		if (ctx.mode !== "tui" || event.message.role !== "assistant") return;
+		if (!ctx.hasUI || event.message.role !== "assistant") return;
 		const update = event.assistantMessageEvent;
 		if (update.type !== "text_delta" && update.type !== "thinking_delta" && update.type !== "toolcall_delta") return;
 		if (!update.delta) return;
@@ -508,7 +289,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", (event, ctx) => {
-		if (ctx.mode !== "tui" || event.message.role !== "assistant") return;
+		if (!ctx.hasUI || event.message.role !== "assistant") return;
 		stopWaitTicker();
 		const state = response;
 		response = undefined;
@@ -525,7 +306,7 @@ export default function (pi: ExtensionAPI) {
 		if (!state || !hasText || (message.stopReason !== "stop" && message.stopReason !== "length")) {
 			if (lastFinalSpeed !== undefined && lastFinalTtft !== undefined) {
 				updateStatus(ctx, lastFinalSpeed, lastFinalTtft, false);
-			} else {
+			} else if (enabled) {
 				ctx.ui.setStatus(STATUS, undefined);
 			}
 			return;
@@ -558,25 +339,31 @@ export default function (pi: ExtensionAPI) {
 			lastFinalSpeed = finalSpeed;
 			lastFinalTtft = ttft ?? 0;
 			updateStatus(ctx, finalSpeed, lastFinalTtft, false);
-		} else {
+		} else if (enabled) {
 			ctx.ui.setStatus(STATUS, undefined);
 		}
 	});
 
 	pi.registerCommand(COMMAND, {
-		description: "Toggle output speed and TTFT in Pi's footer stats line",
+		description: "Toggle output speed and TTFT status display",
 		handler: async (_args, ctx) => {
-			inlineFooterEnabled = !inlineFooterEnabled;
-			if (inlineFooterEnabled) {
-				installFooter(ctx);
-				if (lastFinalSpeed !== undefined && lastFinalTtft !== undefined) {
+			enabled = !enabled;
+			if (enabled) {
+				if (response && response.firstTokenAt === undefined && pendingRequestSentAt !== undefined) {
+					updateStatus(ctx, response.lastLiveSpeed, performance.now() - response.requestSentAt, true);
+					startWaitTicker(ctx);
+				} else if (response && response.firstTokenAt !== undefined) {
+					updateStatus(ctx, response.lastLiveSpeed, response.firstTokenAt - response.requestSentAt, false);
+				} else if (lastFinalSpeed !== undefined && lastFinalTtft !== undefined) {
 					updateStatus(ctx, lastFinalSpeed, lastFinalTtft, false);
 				}
-				ctx.ui.notify("Inline speed and TTFT enabled", "info");
+				if (ctx.hasUI) ctx.ui.notify("Output speed and TTFT display enabled", "info");
 			} else {
-				clearSpeed(ctx);
-				ctx.ui.setFooter(undefined);
-				ctx.ui.notify("Pi's built-in footer restored", "info");
+				stopWaitTicker();
+				if (ctx.hasUI) {
+					ctx.ui.setStatus(STATUS, undefined);
+					ctx.ui.notify("Output speed and TTFT display disabled", "info");
+				}
 			}
 		},
 	});
@@ -586,24 +373,17 @@ export default function (pi: ExtensionAPI) {
 		lastFinalSpeed = undefined;
 		lastFinalTtft = undefined;
 	});
-	pi.on("model_select", (event, ctx) => {
+	pi.on("model_select", (_event, ctx) => {
 		clearSpeed(ctx);
 		lastFinalSpeed = undefined;
 		lastFinalTtft = undefined;
-		activeModel = event.model;
-		activeThinkingLevel = ctx.thinkingLevel;
-		requestFooterRender?.();
-	});
-	pi.on("thinking_level_select", (event, _ctx) => {
-		activeThinkingLevel = event.level;
-		requestFooterRender?.();
 	});
 	pi.on("agent_end", (_event, ctx) => {
 		if (pendingRequestSentAt === undefined && response === undefined) return;
 		stopWaitTicker();
 		pendingRequestSentAt = undefined;
 		response = undefined;
-		if (ctx.mode === "tui" && inlineFooterEnabled) {
+		if (ctx.hasUI && enabled) {
 			if (lastFinalSpeed !== undefined && lastFinalTtft !== undefined) {
 				updateStatus(ctx, lastFinalSpeed, lastFinalTtft, false);
 			} else {
@@ -613,6 +393,8 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		clearSpeed(ctx);
-		if (ctx.mode === "tui") ctx.ui.setFooter(undefined);
+		unregisterFromCustomFooter();
+		unsubscribeCustomFooterReady?.();
+		unsubscribeCustomFooterReady = undefined;
 	});
 }

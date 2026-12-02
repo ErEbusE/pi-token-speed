@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Show live output speed and TTFT in the Pi footer",
   "keywords": ["pi-package", "pi", "extension", "token-speed", "ttft"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ErEbusE/pi-token-speed.git"
+  },
   "type": "module",
   "pi": {
     "extensions": ["./token-speed.ts"]

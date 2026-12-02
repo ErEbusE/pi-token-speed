@@ -1,9 +1,6 @@
 # pi-token-speed
 
-<p align="center">
-  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/ErEbusE/pi-token-speed?label=license&color=blue"></a>
-  <img alt="Node >= 22.19.0" src="https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen">
-</p>
+[![License: MIT](https://img.shields.io/github/license/ErEbusE/pi-token-speed?label=license&color=blue)](./LICENSE)
 
 一个 Pi 扩展，用于在 TUI 底部状态栏（footer）实时显示 token 生成速度（`tok/s`）和首 token 延迟（`TTFT`）。
 

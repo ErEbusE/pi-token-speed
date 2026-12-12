@@ -39,11 +39,13 @@ function createMockHarness(options = {}) {
 	const emittedEvents = [];
 	let branchEntries = [...(options.branchEntries ?? [])];
 	let setFooterCalls = 0;
+	let idle = options.isIdle;
 
 	const ctx = {
 		mode: options.mode ?? "tui",
 		hasUI: options.hasUI ?? true,
 		model: options.model ?? { provider: "openai", id: "gpt-5" },
+		...(idle !== undefined ? { isIdle: () => idle } : {}),
 		sessionManager: {
 			getBranch: () => branchEntries,
 		},
@@ -103,6 +105,9 @@ function createMockHarness(options = {}) {
 		getBranchEntries: () => branchEntries,
 		setBranchEntries(entries) {
 			branchEntries = [...entries];
+		},
+		setIdle(value) {
+			idle = value;
 		},
 		getSetFooterCalls: () => setFooterCalls,
 		emitLifecycle(event, payload = {}) {
@@ -391,4 +396,105 @@ test("persists final metrics to session entries and restores them on resume and 
 	resumed.setBranchEntries([]);
 	resumed.emitLifecycle("session_tree");
 	assert.equal(resumed.statuses.has("output-speed"), false);
+});
+
+test("ignores idle and mid-turn cache warming before_provider_request events without breaking real turns", (t) => {
+	let intervalCalls = 0;
+	const origSetInterval = globalThis.setInterval;
+	t.after(() => {
+		globalThis.setInterval = origSetInterval;
+	});
+	globalThis.setInterval = (...args) => {
+		intervalCalls++;
+		return origSetInterval(...args);
+	};
+
+	const h = createMockHarness({ isIdle: true });
+	tokenSpeedExtension(h.pi);
+
+	h.emitLifecycle("session_start");
+
+	// 1. Idle cache warming must be ignored completely (no status, no waitTicker)
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 1 } });
+	assert.equal(intervalCalls, 0);
+	assert.equal(h.statuses.has("output-speed"), false);
+
+	// 2. Real turn starts -> tracked normally
+	h.setIdle(false);
+	h.emitLifecycle("turn_start");
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 8192 } });
+	assert.equal(intervalCalls, 1);
+	const statusCountBeforeWarm = h.statusHistory.length;
+
+	// Concurrent 1-token cache warming while request is already in flight must be ignored
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 1 } });
+	assert.equal(intervalCalls, 1);
+	assert.equal(h.statusHistory.length, statusCountBeforeWarm);
+
+	// Normal provider retry payload resets waiting state
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 8192 } });
+	assert.equal(intervalCalls, 2);
+	assert.equal(h.statusHistory.length, statusCountBeforeWarm + 1);
+
+	h.emitLifecycle("message_start", { message: { role: "assistant" } });
+	h.emitLifecycle("message_update", {
+		message: { role: "assistant", usage: { output: 20 } },
+		assistantMessageEvent: { type: "text_delta", delta: "hello world" },
+	});
+	h.emitLifecycle("message_end", {
+		message: { role: "assistant", stopReason: "toolUse" },
+	});
+	h.emitLifecycle("tool_execution_start", { toolCallId: "t1", toolName: "bash" });
+
+	const statusBeforeToolWarm = h.statuses.get("output-speed");
+	const intervalBeforeToolWarm = intervalCalls;
+
+	// 3. Streaming-phase cache warming during long tool execution must be ignored
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 1 } });
+	assert.equal(intervalCalls, intervalBeforeToolWarm);
+	assert.equal(h.statuses.get("output-speed"), statusBeforeToolWarm);
+
+	h.emitLifecycle("turn_end", {
+		message: {
+			role: "assistant",
+			stopReason: "toolUse",
+			durationMs: 500,
+			usage: { output: 20 },
+			content: [{ type: "toolCall", id: "t1", name: "bash", arguments: {} }],
+		},
+	});
+
+	// 4. Next turn_start re-enables tracking cleanly
+	h.emitLifecycle("turn_start");
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 8192 } });
+	assert.equal(intervalCalls, intervalBeforeToolWarm + 1);
+	h.emitLifecycle("message_start", { message: { role: "assistant" } });
+	h.emitLifecycle("message_update", {
+		message: { role: "assistant", usage: { output: 40 } },
+		assistantMessageEvent: { type: "text_delta", delta: "final answer" },
+	});
+	h.emitLifecycle("message_end", { message: { role: "assistant", stopReason: "stop" } });
+	h.emitLifecycle("turn_end", {
+		message: {
+			role: "assistant",
+			stopReason: "stop",
+			durationMs: 1000,
+			usage: { output: 40 },
+			content: [{ type: "text", text: "final answer" }],
+		},
+	});
+	h.emitLifecycle("agent_end");
+	h.setIdle(true);
+
+	const finalStatus = h.statuses.get("output-speed");
+	assert.ok(finalStatus);
+	assert.equal(finalStatus.endsWith("…"), false);
+
+	// 5. Idle cache warming after turn completion preserves final speed status
+	const intervalAfterRun = intervalCalls;
+	h.emitLifecycle("before_provider_request", { payload: { max_tokens: 1 } });
+	assert.equal(intervalCalls, intervalAfterRun);
+	assert.equal(h.statuses.get("output-speed"), finalStatus);
+
+	h.emitLifecycle("session_shutdown");
 });

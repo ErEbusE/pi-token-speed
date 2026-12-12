@@ -51,6 +51,18 @@ function formatLatency(ms: number): string {
 	return ms < 1000 ? `${Math.max(0, Math.round(ms))}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCacheWarmingPayload(payload: unknown): boolean {
+	if (!isRecord(payload)) return false;
+	if (payload.max_tokens === 1 || payload.max_completion_tokens === 1) return true;
+	if (isRecord(payload.generationConfig) && payload.generationConfig.maxOutputTokens === 1) return true;
+	if (isRecord(payload.inferenceConfig) && payload.inferenceConfig.maxTokens === 1) return true;
+	return false;
+}
+
 // BEGIN TESTABLE SPEED CALCULATIONS
 const SPEED_WINDOW = 16;
 const SMALL_WINDOW = 7;
@@ -154,6 +166,8 @@ export default function (pi: ExtensionAPI) {
 	let lastFinalTtft: number | undefined;
 	let waitTicker: ReturnType<typeof setInterval> | undefined;
 	let unsubscribeCustomFooterReady: (() => void) | undefined;
+	let sawTurnLifecycle = false;
+	let awaitingAssistant = false;
 
 	const registerWithCustomFooter = () => {
 		pi.events.emit(CUSTOM_FOOTER_EVENTS.register, {
@@ -268,13 +282,33 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		awaitingAssistant = false;
 		ensureCustomFooterSubscription();
 		registerWithCustomFooter();
 		restoreFromBranch(ctx);
 	});
 
-	pi.on("before_provider_request", (_event, ctx) => {
+	pi.on("turn_start", () => {
+		sawTurnLifecycle = true;
+		awaitingAssistant = true;
+	});
+
+	pi.on("message_end", (event) => {
+		if (event.message.role !== "assistant") return;
+		sawTurnLifecycle = true;
+		awaitingAssistant = false;
+	});
+
+	pi.on("tool_execution_start", () => {
+		sawTurnLifecycle = true;
+		awaitingAssistant = false;
+	});
+
+	pi.on("before_provider_request", (event, ctx) => {
 		if (!ctx.hasUI) return;
+		if (typeof ctx.isIdle === "function" && ctx.isIdle()) return;
+		if (sawTurnLifecycle && !awaitingAssistant) return;
+		if (response !== undefined && isCacheWarmingPayload(event?.payload)) return;
 		stopWaitTicker();
 		pendingRequestSentAt = performance.now();
 		response = {
@@ -327,6 +361,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("turn_end", (event, ctx) => {
+		awaitingAssistant = false;
 		if (!ctx.hasUI || event.message.role !== "assistant") return;
 		stopWaitTicker();
 		const state = response;
@@ -413,6 +448,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		awaitingAssistant = false;
 		restoreFromBranch(ctx);
 	});
 	pi.on("model_select", (_event, ctx) => {
@@ -421,6 +457,7 @@ export default function (pi: ExtensionAPI) {
 		lastFinalTtft = undefined;
 	});
 	pi.on("agent_end", (_event, ctx) => {
+		awaitingAssistant = false;
 		if (pendingRequestSentAt === undefined && response === undefined) return;
 		stopWaitTicker();
 		pendingRequestSentAt = undefined;
@@ -434,6 +471,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
+		awaitingAssistant = false;
+		sawTurnLifecycle = false;
 		clearSpeed(ctx);
 		unregisterFromCustomFooter();
 		unsubscribeCustomFooterReady?.();

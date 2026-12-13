@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
+import { performance } from "node:perf_hooks";
 import { runInNewContext } from "node:vm";
 import tokenSpeedExtension from "../token-speed.ts";
 
@@ -65,6 +66,11 @@ function createMockHarness(options = {}) {
 	};
 
 	const pi = {
+		registerFlag(name, options) {
+			assert.equal(name, "token-speed-split");
+			assert.equal(options.type, "boolean");
+		},
+		getFlag: (name) => name === "token-speed-split" && options.split === true,
 		on(event, cb) {
 			const list = handlers.get(event) ?? [];
 			list.push(cb);
@@ -497,4 +503,129 @@ test("ignores idle and mid-turn cache warming before_provider_request events wit
 	assert.equal(h.statuses.get("output-speed"), finalStatus);
 
 	h.emitLifecycle("session_shutdown");
+});
+
+function splitHarness(options) {
+	const h = createMockHarness({ ...options, split: true });
+	const items = new Map();
+	h.pi.events.on("custom-footer:register", (item) => items.set(item.id, item));
+	h.pi.events.on("custom-footer:unregister", ({ id }) => items.delete(id));
+	h.pi.events.on("custom-footer:update", (patch) => Object.assign(items.get(patch.id), patch));
+	tokenSpeedExtension(h.pi);
+	h.emitLifecycle("session_start");
+	return { ...h, items, values: () => Array.from(items.values(), (item) => item.render()) };
+}
+
+function delta(h, output, type = "text_delta") {
+	h.emitLifecycle("message_update", {
+		message: { role: "assistant", usage: { output } },
+		assistantMessageEvent: { type, delta: "abcd" },
+	});
+}
+
+function finish(h, output, durationMs, stopReason = "stop", text = "answer") {
+	h.emitLifecycle("turn_end", {
+		message: { role: "assistant", usage: { output }, durationMs, stopReason, content: [{ type: "text", text }] },
+	});
+}
+
+test("split is opt-in, uses one native status, respects the master switch and cleans up all four IDs", async () => {
+	const h = splitHarness();
+	assert.deepEqual([...h.items.keys()], [
+		"pi-token-speed:rate.live", "pi-token-speed:rate.avg", "pi-token-speed:ttft", "pi-token-speed:ttft.avg",
+	]);
+	assert.deepEqual([...h.items.values()].map((item) => item.statusKey), ["output-speed", undefined, undefined, undefined]);
+	assert.deepEqual(h.values(), ["⚡--tok/s", "Avg--tok/s", "TTFT--", "AvgTTFT--"]);
+	assert.equal(h.statuses.size, 0);
+	h.emitLifecycle("before_provider_request");
+	assert.equal(h.statuses.size, 1);
+	const count = h.statusHistory.length;
+	delta(h, 1);
+	assert.equal(h.statusHistory.length, count + 1, "one refresh, not four");
+	assert.match(h.values()[2], /^TTFT\d+ms$/);
+	await h.runCommand("token-speed");
+	h.pi.events.emit("custom-footer:ready", { version: 1 });
+	assert.equal(h.statuses.size, 0);
+	assert.deepEqual(h.values(), Array(4).fill(undefined), "even a forced-visible item must return nothing");
+	await h.runCommand("token-speed");
+	assert.equal(h.statuses.size, 1);
+	await h.runCommand("token-speed", "combined");
+	assert.deepEqual([...h.items.keys()], ["pi-token-speed:output-speed"]);
+	await h.runCommand("token-speed", "split");
+	assert.equal(h.items.size, 4);
+	h.emitLifecycle("session_shutdown");
+	assert.equal(h.items.size, 0);
+	assert.equal(h.statuses.size, 0);
+});
+
+test("the final and weighted rate keep the original first batch after live samples roll over", (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const h = splitHarness({ model: { provider: "test", id: "long" } });
+	h.emitLifecycle("before_provider_request");
+	for (now = 1; now <= 1200; now++) delta(h, now);
+	finish(h, 1200, 1200);
+	assert.equal(h.getBranchEntries().length, 1);
+	assert.deepEqual(h.getBranchEntries()[0].data, {
+		version: 2, model: "test/long", speed: 1000, ttft: 1, tokensAfterFirst: 1199, msAfterFirst: 1199,
+	});
+	assert.deepEqual(h.values(), ["⚡1000tok/s", "Avg1000tok/s", "TTFT1ms", "AvgTTFT1ms"]);
+});
+
+test("average rate weights post-first intervals, TTFT counts observations, both restore by branch and model", (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const h = splitHarness({ model: { provider: "test", id: "average" } });
+	h.emitLifecycle("before_provider_request");
+	now = 100;
+	delta(h, 5, "thinking_delta");
+	now = 1100;
+	delta(h, 15);
+	finish(h, 15, 1100);
+	const earlier = [...h.getBranchEntries()];
+	h.emitLifecycle("before_provider_request");
+	now = 1400;
+	delta(h, 2, "toolcall_delta");
+	now = 4400;
+	delta(h, 92);
+	finish(h, 92, 3300, "length");
+	assert.deepEqual(h.values(), ["⚡30.0tok/s", "Avg25.0tok/s", "TTFT300ms", "AvgTTFT200ms"]);
+	h.ctx.model = { provider: "other", id: "average" };
+	h.emitLifecycle("model_select");
+	assert.deepEqual(h.values(), ["⚡--tok/s", "Avg--tok/s", "TTFT--", "AvgTTFT--"]);
+	h.ctx.model = { provider: "test", id: "average" };
+	h.emitLifecycle("model_select");
+	assert.equal(h.values()[1], "Avg25.0tok/s");
+	h.setBranchEntries(earlier);
+	h.emitLifecycle("session_tree");
+	assert.deepEqual(h.values(), ["⚡10.0tok/s", "Avg10.0tok/s", "TTFT100ms", "AvgTTFT100ms"]);
+	for (const reason of ["aborted", "error", "toolUse", "stop"]) {
+		h.emitLifecycle("before_provider_request");
+		delta(h, 2);
+		finish(h, 5, 100, reason, reason === "stop" ? " " : "answer");
+	}
+	assert.equal(h.getBranchEntries().length, 1);
+	assert.equal(h.values()[3], "AvgTTFT100ms");
+});
+
+test("missing timestamps and fallback rates do not contaminate averages, including on reload", (t) => {
+	let now = 0;
+	t.mock.method(performance, "now", () => now);
+	const h = splitHarness({
+		branchEntries: [{ type: "custom", customType: "pi-token-speed", data: { speed: 3, ttft: 0, model: "test/missing" } }],
+		model: { provider: "test", id: "missing" },
+	});
+	assert.deepEqual(h.values(), ["⚡3.0tok/s", "Avg--tok/s", "TTFT0ms", "AvgTTFT--"]);
+	h.emitLifecycle("before_provider_request");
+	now = 200;
+	delta(h, 2);
+	finish(h, 20, 1000);
+	assert.equal(h.values()[3], "AvgTTFT200ms");
+	h.emitLifecycle("before_provider_request");
+	finish(h, 30, 1000);
+	assert.equal(h.getBranchEntries().at(-1).data.ttft, undefined);
+	delta(h, 2); // no matching before_provider_request
+	finish(h, 30, 1000);
+	h.emitLifecycle("session_tree");
+	assert.deepEqual(h.values(), ["⚡30.0tok/s", "Avg--tok/s", "TTFT--", "AvgTTFT200ms"]);
 });

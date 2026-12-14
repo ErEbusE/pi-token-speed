@@ -501,10 +501,10 @@ export default function (pi: ExtensionAPI) {
 		}
 		recordHistory(history, key, state.samples);
 
-		// The message duration is provider stream time. On older hosts use the
-		// clock at message_end, never time spent waiting for local tools.
-		const endedAt = state.endedAt ?? (message.stopReason === "toolUse" ? undefined : performance.now());
-		const durationMs = message.durationMs ?? (endedAt !== undefined ? endedAt - state.requestSentAt : undefined);
+		// Measure request start, first delta, and message_end on one clock.
+		// The host's stream duration is a fallback when no end timestamp was
+		// observed; turn_end can include arbitrarily long local tool execution.
+		const durationMs = state.endedAt !== undefined ? state.endedAt - state.requestSentAt : message.durationMs;
 		const ttft = state.firstTokenAt !== undefined && sentAt !== undefined ? state.firstTokenAt - state.requestSentAt : undefined;
 		const totalTokens = message.usage.output > 0
 			? message.usage.output

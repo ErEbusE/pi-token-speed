@@ -604,7 +604,8 @@ test("averages cover a whole work cycle including tool calls, never the tool exe
 	delta(h, 2, "thinking_delta");
 	now += 3000;
 	delta(h, 92);
-	finish(h, 92, 3300, "length");
+	h.emitLifecycle("message_end", { message: { role: "assistant" } });
+	finish(h, 92, 5300, "length"); // Host duration can have a different start; use our matched clocks.
 	assert.deepEqual(h.values(), ["⚡30.0tok/s", "Avg25.0tok/s", "TTFT300ms", "AvgTTFT200ms"]);
 
 	// Another extension can ask for continuation at the before-settle boundary.

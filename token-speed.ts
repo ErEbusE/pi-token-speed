@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 const STATUS = "output-speed";
 const COMMAND = "token-speed";
 const ENTRY_TYPE = "pi-token-speed";
+const CYCLE_ENTRY_TYPE = "pi-token-speed-cycle";
 const IDLE_PLACEHOLDER = "⚡--tok/s TTFT--";
 const CUSTOM_FOOTER_ITEM_ID = "pi-token-speed:output-speed";
 const CUSTOM_FOOTER_SOURCE = "pi-token-speed";
@@ -13,6 +14,7 @@ const CUSTOM_FOOTER_EVENTS = {
 	unregister: "custom-footer:unregister",
 	ready: "custom-footer:ready",
 	discover: "custom-footer:discover",
+	requestRender: "custom-footer:request-render",
 } as const;
 const METRICS = ["rate.live", "rate.avg", "ttft", "ttft.avg"] as const;
 type Metric = typeof METRICS[number];
@@ -30,6 +32,7 @@ type ResponseState = {
 	requestSentAt: number;
 	firstTokenAt?: number;
 	firstBatchTokens?: number;
+	endedAt?: number;
 	chars: number;
 	samples: Sample[];
 	lastLiveSpeed?: number;
@@ -47,6 +50,13 @@ type PersistedSpeedEntry = {
 };
 
 type Totals = { tokens: number; ms: number; ttftSum: number; ttftCount: number };
+type CompletedCycle = Totals & { version: 1; model: string };
+type WorkCycle = {
+	totals: Totals;
+	observed: boolean;
+	outcome?: "completed" | "aborted" | "error";
+};
+type DisplayPhase = "waiting" | "streaming" | "finished";
 
 function positive(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -56,11 +66,7 @@ function validTime(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-// Only completed, measured v2 observations contribute. Older entries have no
-// duration/weight, and stored zero even when TTFT was unknown.
-function accumulate(totals: Map<string, Totals>, entry: Partial<PersistedSpeedEntry>) {
-	if (entry.version !== 2 || typeof entry.model !== "string" || !entry.model) return;
-	const sum = totals.get(entry.model) ?? { tokens: 0, ms: 0, ttftSum: 0, ttftCount: 0 };
+function addObservation(sum: Totals, entry: Partial<PersistedSpeedEntry>): void {
 	if (positive(entry.tokensAfterFirst) && positive(entry.msAfterFirst)) {
 		sum.tokens += entry.tokensAfterFirst;
 		sum.ms += entry.msAfterFirst;
@@ -69,7 +75,15 @@ function accumulate(totals: Map<string, Totals>, entry: Partial<PersistedSpeedEn
 		sum.ttftSum += entry.ttft;
 		sum.ttftCount++;
 	}
-	totals.set(entry.model, sum);
+}
+
+function parseCompletedCycle(data: unknown, model: string): CompletedCycle | undefined {
+	if (!isRecord(data) || data.version !== 1 || data.model !== model) return undefined;
+	const { tokens, ms, ttftSum, ttftCount } = data;
+	if (!validTime(tokens) || !validTime(ms) || (tokens === 0) !== (ms === 0) ||
+		!validTime(ttftCount) || !Number.isSafeInteger(ttftCount) ||
+		!validTime(ttftSum) || (!ttftCount && ttftSum !== 0) || (!ms && !ttftCount)) return undefined;
+	return { version: 1, model, tokens, ms, ttftSum, ttftCount };
 }
 
 function getHistoryStore(): HistoryStore {
@@ -207,7 +221,9 @@ export default function (pi: ExtensionAPI) {
 	let sawTurnLifecycle = false;
 	let awaitingAssistant = false;
 
-	const totals = new Map<string, Totals>();
+	let workCycle: WorkCycle | undefined;
+	let lastCycle: CompletedCycle | undefined;
+	let nativeText: string | undefined;
 	let split = false;
 	let snapshot: Partial<Record<Metric, string>> = {};
 
@@ -226,6 +242,7 @@ export default function (pi: ExtensionAPI) {
 					render: () => enabled ? snapshot[key] : undefined,
 					slot: "stats",
 					order: 100 + 10 * index,
+					truncate: false,
 					visible: enabled,
 					source: CUSTOM_FOOTER_SOURCE,
 				});
@@ -284,49 +301,57 @@ export default function (pi: ExtensionAPI) {
 		waitTicker = undefined;
 	};
 
-	const updateStatus = (ctx: ExtensionContext, speed: number | undefined, ttft: number | undefined, waiting: boolean) => {
+	const updateStatus = (ctx: ExtensionContext, speed: number | undefined, ttft: number | undefined, phase: DisplayPhase) => {
 		if (!ctx.hasUI) return;
-		const key = responseKey(ctx);
-		const sum = key ? totals.get(key) : undefined;
-		const shownSpeed = positive(speed) ? speed : lastFinalSpeed;
-		const idle = !waiting && shownSpeed === undefined && ttft === undefined;
-		const rateText = positive(shownSpeed) ? formatSpeed(shownSpeed) : idle ? "--" : "...";
-		snapshot = {
+		const sum = workCycle?.observed ? workCycle.totals : lastCycle;
+		const shownSpeed = positive(speed) ? speed : undefined;
+		const waiting = phase === "waiting";
+		const rateText = shownSpeed !== undefined ? formatSpeed(shownSpeed) : phase === "finished" ? "--" : "...";
+		const next = {
 			"rate.live": `⚡${rateText}tok/s`,
 			"rate.avg": `Avg${sum?.ms ? formatSpeed(sum.tokens * 1000 / sum.ms) : "--"}tok/s`,
 			ttft: `TTFT${validTime(ttft) ? formatLatency(ttft) : "--"}${waiting ? "…" : ""}`,
 			"ttft.avg": `AvgTTFT${sum?.ttftCount ? formatLatency(sum.ttftSum / sum.ttftCount) : "--"}`,
 		};
-		if (enabled) ctx.ui.setStatus(STATUS, idle ? undefined : `${snapshot["rate.live"]} ${snapshot.ttft}`);
+		const changed = METRICS.some((key) => snapshot[key] !== next[key]);
+		snapshot = next;
+		if (!enabled) return;
+		const summary = phase === "finished" && shownSpeed === undefined && ttft === undefined
+			? undefined : `${snapshot["rate.live"]} ${snapshot.ttft}`;
+		if (summary !== nativeText) {
+			nativeText = summary;
+			ctx.ui.setStatus(STATUS, summary);
+		} else if (split && changed) pi.events.emit(CUSTOM_FOOTER_EVENTS.requestRender, undefined);
 	};
 
-	const showLast = (ctx: ExtensionContext) => updateStatus(ctx, lastFinalSpeed, lastFinalTtft, false);
+	const showLast = (ctx: ExtensionContext) => updateStatus(ctx, lastFinalSpeed, lastFinalTtft, "finished");
 
-	const clearSpeed = () => {
+	const clearResponse = () => {
 		stopWaitTicker();
 		response = undefined;
 		pendingRequestSentAt = undefined;
-		snapshot = {};
 	};
 
 	const restoreFromBranch = (ctx: ExtensionContext) => {
-		clearSpeed();
+		clearResponse();
 		lastFinalSpeed = undefined;
 		lastFinalTtft = undefined;
-		totals.clear();
-		const branch = ctx.sessionManager?.getBranch?.() ?? [];
+		lastCycle = undefined;
 		const key = responseKey(ctx);
-		for (const entry of branch) {
-			if (entry?.type !== "custom" || entry.customType !== ENTRY_TYPE) continue;
-			const data = entry.data as Partial<PersistedSpeedEntry> | undefined;
-			if (!data) continue;
-			if (data.version === 2) {
-				accumulate(totals, data);
-				if (data.model !== key || (!positive(data.speed) && !validTime(data.ttft))) continue;
-			} else if (!positive(data.speed) || !validTime(data.ttft)) continue;
-			// Keep v1's last-summary restoration; never synthesize averages from it.
-			lastFinalSpeed = positive(data.speed) ? data.speed : undefined;
-			lastFinalTtft = validTime(data.ttft) ? data.ttft : undefined;
+		if (key) {
+			for (const entry of ctx.sessionManager?.getBranch?.() ?? []) {
+				if (entry?.type !== "custom" || !isRecord(entry.data)) continue;
+				if (entry.customType === CYCLE_ENTRY_TYPE) {
+					lastCycle = parseCompletedCycle(entry.data, key) ?? lastCycle;
+				} else if (entry.customType === ENTRY_TYPE && entry.data.model === key) {
+					const { speed, ttft, version } = entry.data;
+					if (version === 2 ? positive(speed) || validTime(ttft) :
+						version === undefined && positive(speed) && validTime(ttft)) {
+						lastFinalSpeed = positive(speed) ? speed : undefined;
+						lastFinalTtft = validTime(ttft) ? ttft : undefined;
+					}
+				}
+			}
 		}
 		showLast(ctx);
 	};
@@ -353,7 +378,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const now = performance.now();
 			const state = ensureResponse(now);
-			updateStatus(ctx, state.lastLiveSpeed, now - state.requestSentAt, true);
+			updateStatus(ctx, state.lastLiveSpeed, now - state.requestSentAt, "waiting");
 		}, LIVE_REFRESH_MS);
 		waitTicker.unref?.();
 	};
@@ -364,17 +389,29 @@ export default function (pi: ExtensionAPI) {
 		const useSplit = pi.getFlag?.("token-speed-split") === true;
 		if (useSplit !== split) unregisterFromCustomFooter();
 		split = useSplit;
-		registerWithCustomFooter();
+		workCycle = undefined;
 		restoreFromBranch(ctx);
+		registerWithCustomFooter();
+	});
+
+	pi.on("before_agent_start", (_event, ctx) => {
+		workCycle = { totals: { tokens: 0, ms: 0, ttftSum: 0, ttftCount: 0 }, observed: false };
+		clearResponse();
+		showLast(ctx);
 	});
 
 	pi.on("turn_start", () => {
+		// Continuation or retry supersedes any previous pre-settle outcome.
+		if (workCycle) workCycle.outcome = undefined;
 		sawTurnLifecycle = true;
 		awaitingAssistant = true;
 	});
 
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant") return;
+		// turn_end can be much later, after local tools finish executing.
+		if (response) response.endedAt = performance.now();
+		stopWaitTicker();
 		sawTurnLifecycle = true;
 		awaitingAssistant = false;
 	});
@@ -398,7 +435,7 @@ export default function (pi: ExtensionAPI) {
 			lastLiveSpeed: lastFinalSpeed,
 			lastRenderedAt: -Infinity,
 		};
-		updateStatus(ctx, lastFinalSpeed, 0, true);
+		updateStatus(ctx, lastFinalSpeed, 0, "waiting");
 		startWaitTicker(ctx);
 	});
 
@@ -441,7 +478,7 @@ export default function (pi: ExtensionAPI) {
 		if (speed !== undefined && speed > 0) state.lastLiveSpeed = speed;
 		const ttft = pendingRequestSentAt !== undefined && state.firstTokenAt !== undefined
 			? state.firstTokenAt - state.requestSentAt : undefined;
-		updateStatus(ctx, state.lastLiveSpeed, ttft, false);
+		updateStatus(ctx, state.lastLiveSpeed, ttft, "streaming");
 	});
 
 	pi.on("turn_end", (event, ctx) => {
@@ -457,17 +494,18 @@ export default function (pi: ExtensionAPI) {
 		const key = responseKey(ctx);
 		const gate = plausibilityGate(history, key);
 
-		if (state && (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse")) {
-			recordHistory(history, key, state.samples);
-		}
-
-		if (!state || !hasText || (message.stopReason !== "stop" && message.stopReason !== "length")) {
+		const eligible = message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse";
+		if (!state || !eligible) {
 			showLast(ctx);
 			return;
 		}
+		recordHistory(history, key, state.samples);
 
-		const durationMs = message.durationMs ?? performance.now() - state.requestSentAt;
-		const ttft = state.firstTokenAt !== undefined && sentAt !== undefined ? state.firstTokenAt - sentAt : undefined;
+		// The message duration is provider stream time. On older hosts use the
+		// clock at message_end, never time spent waiting for local tools.
+		const endedAt = state.endedAt ?? (message.stopReason === "toolUse" ? undefined : performance.now());
+		const durationMs = message.durationMs ?? (endedAt !== undefined ? endedAt - state.requestSentAt : undefined);
+		const ttft = state.firstTokenAt !== undefined && sentAt !== undefined ? state.firstTokenAt - state.requestSentAt : undefined;
 		const totalTokens = message.usage.output > 0
 			? message.usage.output
 			: Math.ceil(state.chars / 4);
@@ -475,7 +513,7 @@ export default function (pi: ExtensionAPI) {
 
 		const entry: PersistedSpeedEntry = { version: 2, model: key };
 		if (validTime(ttft)) entry.ttft = ttft;
-		if (validTime(ttft) && durationMs > ttft && state.firstBatchTokens !== undefined && state.samples.length > 1) {
+		if (validTime(ttft) && positive(durationMs) && durationMs > ttft && state.firstBatchTokens !== undefined && state.samples.length > 1) {
 			const tokens = totalTokens - state.firstBatchTokens;
 			const ms = durationMs - ttft;
 			const average = tokens * 1000 / ms;
@@ -487,22 +525,48 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (finalSpeed === undefined) finalSpeed = estimateSpeed(state.samples, gate);
-		if (finalSpeed === undefined && durationMs > 0 && totalTokens > 0) {
+		if (finalSpeed === undefined && positive(durationMs) && totalTokens > 0) {
 			const throughput = totalTokens * 1000 / durationMs;
 			finalSpeed = gate ? Math.min(throughput, gate.bound) : throughput;
 		}
 
+		if (workCycle && (entry.ttft !== undefined || entry.tokensAfterFirst !== undefined)) {
+			workCycle.observed = true;
+			addObservation(workCycle.totals, entry);
+		}
+		// Preserve the prior per-response native summary behavior: only a
+		// completed textual response replaces it, not an intermediate tool call.
+		if (!hasText || message.stopReason === "toolUse") {
+			showLast(ctx);
+			return;
+		}
 		if (positive(finalSpeed)) entry.speed = finalSpeed;
 		if (entry.speed !== undefined || entry.ttft !== undefined) {
 			lastFinalSpeed = entry.speed;
 			lastFinalTtft = entry.ttft;
-			accumulate(totals, entry);
 			pi.appendEntry<PersistedSpeedEntry>(ENTRY_TYPE, entry);
 		}
 		showLast(ctx);
 	});
 
+	pi.on("agent_before_settle", (event) => {
+		if (workCycle) workCycle.outcome = event.outcome;
+	});
+	pi.on("agent_settled", (event, ctx) => {
+		const run = workCycle;
+		workCycle = undefined;
+		clearResponse();
+		const model = responseKey(ctx);
+		if (model && run?.observed && !event.aborted && run.outcome === "completed") {
+			lastCycle = { version: 1, model, ...run.totals };
+			pi.appendEntry<CompletedCycle>(CYCLE_ENTRY_TYPE, lastCycle);
+		}
+		showLast(ctx);
+	});
+
 	pi.registerCommand(COMMAND, {
+		getArgumentCompletions: (prefix) => ["split", "combined"]
+			.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
 		description: "Toggle output speed display, or choose split / combined custom footer items",
 		handler: async (args, ctx) => {
 			const mode = args.trim();
@@ -523,11 +587,11 @@ export default function (pi: ExtensionAPI) {
 			syncCustomFooterVisibility();
 			if (enabled) {
 				if (response && response.firstTokenAt === undefined && pendingRequestSentAt !== undefined) {
-					updateStatus(ctx, response.lastLiveSpeed, performance.now() - response.requestSentAt, true);
+					updateStatus(ctx, response.lastLiveSpeed, performance.now() - response.requestSentAt, "waiting");
 					startWaitTicker(ctx);
 				} else if (response && response.firstTokenAt !== undefined) {
 					const ttft = pendingRequestSentAt === undefined ? undefined : response.firstTokenAt - pendingRequestSentAt;
-					updateStatus(ctx, response.lastLiveSpeed, ttft, false);
+					updateStatus(ctx, response.lastLiveSpeed, ttft, "streaming");
 				} else {
 					showLast(ctx);
 				}
@@ -535,6 +599,7 @@ export default function (pi: ExtensionAPI) {
 			} else {
 				stopWaitTicker();
 				if (ctx.hasUI) {
+					nativeText = undefined;
 					ctx.ui.setStatus(STATUS, undefined);
 					ctx.ui.notify("Output speed and TTFT display disabled", "info");
 				}
@@ -543,6 +608,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		workCycle = undefined;
 		awaitingAssistant = false;
 		restoreFromBranch(ctx);
 	});
@@ -560,7 +626,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", (_event, ctx) => {
 		awaitingAssistant = false;
 		sawTurnLifecycle = false;
-		clearSpeed();
+		workCycle = undefined;
+		clearResponse();
+		nativeText = undefined;
+		snapshot = {};
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS, undefined);
 		unregisterFromCustomFooter();
 		unsubscribeCustomFooterReady?.();
